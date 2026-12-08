@@ -20,7 +20,7 @@ that writes its own run directory.
 | Make target | What it does |
 |---|---|
 | `correctness-dashboard` | Serves the UI on this machine's Tailscale IPv4 and on 127.0.0.1. `PORT=47821`; `LOCAL=1` serves localhost only. |
-| `correctness-run-tla` | `TIER=gate` (the default), `core`, `fast`, `heavy`, `manual`, or `negative`; or `CHECK="<id> <id>..."`; `JOBS=<n>`. |
+| `correctness-run-tla` | `TIER=gate` (the default: the full run, tens of minutes), `quick`, `core`, `fast`, `heavy`, `manual`, or `negative`; or `CHECK="<id> <id>..."`; `JOBS=<n>`. |
 | `correctness-run-sim` | `SCENARIO=metadata SEEDS=200`, plus optional `TRANSITIONS= WORKERS= SEED= POLICY= DIAGNOSTICS=1`. Builds `zig build vopr-build` first unless `NO_BUILD=1`. |
 
 The scripts use only the Python standard library. The Make targets run them

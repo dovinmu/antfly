@@ -271,7 +271,7 @@ SEEDS ?= 200
 correctness-dashboard: ## Serve the correctness dashboard on the Tailscale IPv4 and 127.0.0.1 (PORT=47821; LOCAL=1 for localhost only).
 	@$(CORRECTNESS_PY) $(CORRECTNESS_DIR)/server.py --port $(PORT) $(if $(LOCAL),--local)
 
-correctness-run-tla: tla-tools ## Record a TLA+ run for the dashboard: TIER=<gate|core|fast|heavy|manual|negative> (default gate) or CHECK="<id>...", JOBS=<n>.
+correctness-run-tla: tla-tools ## Record a TLA+ run for the dashboard: TIER=<gate|quick|core|fast|heavy|manual|negative> (default gate, the full run) or CHECK="<id>...", JOBS=<n>.
 	@$(CORRECTNESS_PY) $(CORRECTNESS_DIR)/run_tla.py $(if $(CHECK),$(foreach c,$(CHECK),--check $(c)),--tier $(or $(TIER),gate)) $(if $(JOBS),--jobs $(JOBS))
 
 correctness-run-sim: ## Record a VOPR campaign for the dashboard: SCENARIO=metadata SEEDS=200 [TRANSITIONS= WORKERS= SEED= POLICY=] (builds vopr unless NO_BUILD=1).

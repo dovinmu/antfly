@@ -31,7 +31,8 @@ Wraps scripts/tla-check.sh, recording into <runs>/<run-id>/:
 
 Examples (from the repository root):
   uv run scripts/correctness-dashboard/run_tla.py --tier fast
-  uv run scripts/correctness-dashboard/run_tla.py --gate
+  uv run scripts/correctness-dashboard/run_tla.py --gate    # full run, tens of minutes
+  uv run scripts/correctness-dashboard/run_tla.py --quick
   uv run scripts/correctness-dashboard/run_tla.py --check AntflyNodeDrainLifecycle --check AntflyNodeDrainLifecycleBadApplyTrustsPreflight
 """
 
@@ -57,8 +58,9 @@ def catalogue() -> list[dict]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     what = ap.add_mutually_exclusive_group(required=True)
-    what.add_argument("--tier", help="core|fast|heavy|manual, or gate|negative")
-    what.add_argument("--gate", action="store_true", help="audit + SANY + core + fast + every mutant")
+    what.add_argument("--tier", help="core|fast|heavy|manual, or gate|quick|negative")
+    what.add_argument("--gate", action="store_true", help="the full run: audit + SANY + core + fast + heavy + every mutant")
+    what.add_argument("--quick", action="store_true", help="the full run without the heavy tier")
     what.add_argument("--negative", action="store_true", help="every Bad* mutant")
     what.add_argument("--check", action="append", metavar="ID", help="run named checks (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, help="parallel TLC runs for fast checks and mutants")
@@ -67,12 +69,17 @@ def main() -> int:
 
     if args.tier == "gate":
         args.gate, args.tier = True, None
+    elif args.tier == "quick":
+        args.quick, args.tier = True, None
     elif args.tier == "negative":
         args.negative, args.tier = True, None
 
     cat = [c for c in catalogue() if c["kind"] != "trace"]
     if args.gate:
         mode, sub = "gate", ["gate"]
+        plan = [c for c in cat if c["tier"] in ("core", "fast", "negative", "heavy")]
+    elif args.quick:
+        mode, sub = "quick", ["quick"]
         plan = [c for c in cat if c["tier"] in ("core", "fast", "negative")]
     elif args.negative:
         mode, sub = "negative", ["negative"]
