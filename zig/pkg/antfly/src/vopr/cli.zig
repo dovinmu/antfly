@@ -145,6 +145,8 @@ fn runCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
     } else if (antfly.domain_vopr.kindFromCliName(scenario)) |kind| blk: {
         if (transition_budget != kind.transitionBudget()) return error.ScenarioRequiresFixedTransitionBudget;
         break :blk try antfly.domain_vopr.recordNamed(alloc, scenario, seed);
+    } else if (antfly.derived_trace_vopr.isCliName(scenario)) blk: {
+        break :blk try antfly.derived_trace_vopr.record(seed);
     } else blk: {
         if (transition_budget != 3) return error.TransactionScenarioRequiresThreeTransitions;
         break :blk try antfly.transaction_vopr.record(alloc, seed);
@@ -739,6 +741,7 @@ fn replayKnownScenario(alloc: std.mem.Allocator, recorded: *const vopr.trace.Tra
         return vopr.replay.exact(StandbyScaling, alloc, recorded);
     if (antfly.domain_vopr.kindFromArtifact(recorded) != null)
         return antfly.domain_vopr.replayKnown(alloc, recorded);
+    if (antfly.derived_trace_vopr.matches(recorded)) return antfly.derived_trace_vopr.replay(recorded);
     return error.UnsupportedScenario;
 }
 
@@ -950,6 +953,7 @@ fn defaultCampaignTransitions(scenario: []const u8) !usize {
     if (std.mem.eql(u8, scenario, "standby")) return 33;
     if (std.mem.eql(u8, scenario, "standby-scaling")) return 600_000;
     if (antfly.domain_vopr.kindFromCliName(scenario)) |kind| return kind.transitionBudget();
+    if (antfly.derived_trace_vopr.isCliName(scenario)) return antfly.derived_trace_vopr.transition_budget;
     return error.UnsupportedScenario;
 }
 
@@ -1023,7 +1027,7 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         } else return error.UnknownArgument;
         index += 1;
     }
-    if (!std.mem.eql(u8, domain, "raft") and !std.mem.eql(u8, domain, "transaction")) return error.UnsupportedTlaDomain;
+    const parsed_domain = try TlaDomain.parse(domain);
     const input = trace_path orelse return error.TracePathRequired;
     const output = output_path orelse return error.TraceOutputRequired;
     const encoded = try std.Io.Dir.cwd().readFileAlloc(io, input, alloc, .limited(max_trace_bytes));
@@ -1033,14 +1037,9 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
 
     var ndjson: std.Io.Writer.Allocating = .init(alloc);
     defer ndjson.deinit();
-    var replayed = if (std.mem.eql(u8, domain, "raft"))
-        try antfly.metadata_vopr_harness.replayMetadataVoprCampaignToRaftTrace(alloc, &recorded, &ndjson.writer)
-    else if (std.mem.eql(u8, recorded.header.scenario, antfly.domain_vopr.DistributedTransactionScenario.name))
-        try antfly.domain_vopr.replayDistributedTransactionToTrace(alloc, &recorded, &ndjson.writer)
-    else
-        try antfly.transaction_vopr.replayToTransactionTrace(alloc, &recorded, &ndjson.writer);
+    var replayed = try replayToTlaTrace(alloc, parsed_domain, &recorded, &ndjson.writer);
     defer replayed.deinit();
-    if (std.mem.eql(u8, domain, "raft"))
+    if (parsed_domain == .raft)
         try validateRaftTraceNdjson(alloc, ndjson.written())
     else
         try validateTransactionTraceNdjson(alloc, ndjson.written());
@@ -1052,6 +1051,96 @@ fn tlaCommand(alloc: std.mem.Allocator, io: std.Io, args: []const []const u8) !v
         input,
         output,
     });
+}
+
+/// A `vopr tla --domain` value. It is parsed before the history is read, so an
+/// unknown domain fails first.
+const TlaDomain = union(enum) {
+    raft,
+    transaction,
+    ha_handoff,
+    serverless,
+    /// metadata-vopr or placement-evidence history, for TraceAntflyPlacementReadiness.tla.
+    placement,
+    /// node-drain-lifecycle history, for TraceAntflyNodeDrainLifecycle.tla.
+    drain,
+    /// managed-index-readiness history (vopr/derived_trace_export.zig), for
+    /// the Trace modules under zig/specs/tla/storage/db/.
+    derived,
+    /// `raft-ready[-n<node>|-all]`: Ready pipeline observations of one
+    /// MultiRaft host (default node 1; null = all nodes) from a metadata
+    /// campaign, for TraceAntflyRaftReadyPipeline.tla.
+    /// `host-lifecycle[-n<node>|-all]`: the same host's replica lifecycle
+    /// (catalog restore, phased reconcile), for TraceAntflyManagedHostLifecycle.tla.
+    ready: struct { lifecycle: bool, node: ?u64 },
+
+    fn parse(domain: []const u8) !TlaDomain {
+        if (std.mem.eql(u8, domain, "derived")) return .derived;
+        if (std.mem.startsWith(u8, domain, "raft-ready")) return parseReady(domain, "raft-ready", false);
+        if (std.mem.startsWith(u8, domain, "host-lifecycle")) return parseReady(domain, "host-lifecycle", true);
+        if (std.mem.eql(u8, domain, "placement")) return .placement;
+        if (std.mem.eql(u8, domain, "drain")) return .drain;
+        if (std.mem.eql(u8, domain, "raft")) return .raft;
+        if (std.mem.eql(u8, domain, "transaction")) return .transaction;
+        if (std.mem.eql(u8, domain, "ha-handoff")) return .ha_handoff;
+        if (std.mem.eql(u8, domain, "serverless")) return .serverless;
+        return error.UnsupportedTlaDomain;
+    }
+
+    fn parseReady(domain: []const u8, prefix: []const u8, lifecycle: bool) !TlaDomain {
+        const suffix = domain[prefix.len..];
+        const node: ?u64 = if (suffix.len == 0)
+            1
+        else if (std.mem.eql(u8, suffix, "-all"))
+            null
+        else if (std.mem.startsWith(u8, suffix, "-n"))
+            std.fmt.parseInt(u64, suffix[2..], 10) catch return error.UnsupportedTlaDomain
+        else
+            return error.UnsupportedTlaDomain;
+        return .{ .ready = .{ .lifecycle = lifecycle, .node = node } };
+    }
+};
+
+/// Exact replay of `recorded` with the domain's trace sink writing NDJSON to
+/// `writer`. Each replay must reproduce the recording.
+fn replayToTlaTrace(
+    alloc: std.mem.Allocator,
+    domain: TlaDomain,
+    recorded: *const vopr.trace.Trace,
+    writer: *std.Io.Writer,
+) !vopr.trace.Trace {
+    const scenario = recorded.header.scenario;
+    switch (domain) {
+        .raft => return antfly.metadata_vopr_harness.replayMetadataVoprCampaignToRaftTrace(alloc, recorded, writer),
+        .transaction => {
+            if (std.mem.eql(u8, scenario, antfly.domain_vopr.DistributedTransactionScenario.name))
+                return antfly.domain_vopr.replayDistributedTransactionToTrace(alloc, recorded, writer);
+            if (std.mem.eql(u8, scenario, antfly.domain_vopr.transaction_occ.Scenario.name))
+                return antfly.domain_vopr.transaction_occ.replayToTrace(alloc, recorded, writer);
+            return antfly.transaction_vopr.replayToTransactionTrace(alloc, recorded, writer);
+        },
+        .ha_handoff => return antfly.domain_vopr.ha_lease_handoff.replayToTrace(alloc, recorded, writer),
+        .serverless => return antfly.domain_vopr.serverless_publication.replayToTrace(alloc, recorded, writer),
+        .placement => {
+            if (std.mem.eql(u8, scenario, antfly.placement_evidence_vopr.Scenario.name))
+                return antfly.placement_evidence_vopr.replayToTrace(alloc, recorded, writer);
+            if (!std.mem.eql(u8, scenario, "metadata-vopr")) return error.UnsupportedTlaDomain;
+            const placement_trace = antfly.metadata.placement_trace;
+            placement_trace.sink = writer;
+            defer placement_trace.sink = null;
+            return antfly.metadata_vopr_harness.replayMetadataVoprCampaign(alloc, recorded);
+        },
+        .drain => return antfly.node_drain_vopr.replayToTrace(alloc, recorded, writer),
+        .derived => return antfly.derived_trace_vopr.replayToTrace(recorded, writer),
+        .ready => |ready| {
+            if (!std.mem.eql(u8, scenario, "metadata-vopr")) return error.UnsupportedTlaDomain;
+            return antfly.metadata_vopr_harness.replayMetadataVoprCampaignToReadyTrace(alloc, recorded, .{
+                .writer = writer,
+                .node = ready.node,
+                .kind = if (ready.lifecycle) .lifecycle else .ready,
+            });
+        },
+    }
 }
 
 fn validateRaftTraceNdjson(alloc: std.mem.Allocator, encoded: []const u8) !void {
@@ -2613,12 +2702,12 @@ fn report(action: []const u8, path: []const u8, artifact: *const vopr.trace.Trac
 fn usage() error{InvalidUsage} {
     std.debug.print(
         \\usage:
-        \\  vopr run --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --seed <u64> [--transitions <n>] [--workload smoke|expanded] --trace-out <path>
+        \\  vopr run --scenario metadata|transaction|distributed-data|distributed-transaction|transaction-occ|data-plane|derived-workflow|backup-restore|clock-fault|node-drain|placement-evidence|ha-handoff|ha-handoff-colony-wait|serverless-publication|managed-index-readiness|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --seed <u64> [--transitions <n>] [--workload smoke|expanded] --trace-out <path>
         \\  vopr replay --trace <path>
-        \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|data-plane|derived-workflow|backup-restore|clock-fault|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
+        \\  vopr campaign --scenario metadata|transaction|distributed-data|distributed-transaction|transaction-occ|data-plane|derived-workflow|backup-restore|clock-fault|node-drain|placement-evidence|ha-handoff|ha-handoff-colony-wait|serverless-publication|wal|persistent|index-manager|db-split|raft|lsm|standby|standby-scaling --histories <n> [--transitions <n>] --workers <n> --artifact-dir <path> [--fail-on-findings] [--defer-diagnostics] [--exploration-policy cooperative|bounded-fair|adversarial]
         \\  vopr reduce --trace <path> --out <path> [--attempts <n>]
         \\  vopr promote --trace <path> --name <fixture-name> [--force]
-        \\  vopr tla --trace <path> --domain raft|transaction --out <path.ndjson>
+        \\  vopr tla --trace <path> --domain raft|transaction|ha-handoff|serverless|placement|drain|derived|raft-ready[-n<node>|-all]|host-lifecycle[-n<node>|-all] --out <path.ndjson>
         \\  vopr explain --trace <path> [--failure <ordinal>] --out <path.json>
         \\  vopr debug --trace <path> [--prefix <choice-index>] [--out <path.json>] [--commands <path>] [--interactive]
         \\  vopr results --trace <path> [--run-id <id>] [--history-id <id>] [--json-out <path>] [--html-out <path>]

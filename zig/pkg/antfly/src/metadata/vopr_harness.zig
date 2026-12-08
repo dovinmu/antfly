@@ -70,6 +70,8 @@ const internal_keys = @import("antfly_local_sources").storage_internal_keys;
 const storage_sim = @import("antfly_local_sources").storage_sim_runtime;
 const resource_manager_mod = @import("antfly_local_sources").storage_resource_manager;
 const raft_trace_logger = @import("../tracing/raft_trace_logger.zig");
+const ready_trace_writer = @import("../tracing/ready_trace_writer.zig");
+const lifecycle_trace_writer = @import("../tracing/lifecycle_trace_writer.zig");
 const platform_clock = @import("antfly_platform").clock;
 const platform_time = @import("antfly_platform").time;
 const usermgr = @import("../usermgr/mod.zig");
@@ -3420,6 +3422,12 @@ const TestDescriptorFactory = struct {
     primary_group_id: ?u64 = null,
     trace_group_id: ?u64 = null,
     trace_logger: ?raft_engine.core.TraceLogger = null,
+    /// Installed as RuntimeHooks.ready_trace on the host built with this
+    /// factory (Ready pipeline export, `vopr tla --domain raft-ready`).
+    ready_trace: ?raft_engine.runtime.ready_trace.ReadyTrace = null,
+    /// Installed as HostDeps.lifecycle_trace on the host built with this
+    /// factory (replica lifecycle export, `vopr tla --domain host-lifecycle`).
+    lifecycle_trace: ?raft_host.lifecycle_trace.LifecycleTrace = null,
     active_descriptors: usize = 0,
     retain_transition_runtimes: bool = false,
 
@@ -3550,6 +3558,8 @@ fn makeHostVoprDepsWithTransportExecutor(
             .http = .{
                 .host = .{
                     .descriptor_factory = factory.iface(),
+                    .runtime_hooks = .{ .ready_trace = factory.ready_trace },
+                    .lifecycle_trace = factory.lifecycle_trace,
                 },
                 .request_executor = request_executor,
             },
@@ -11075,6 +11085,17 @@ fn runMetadataVoprCampaignWithChoicesAndRaftTrace(
     raft_trace_writer: ?*std.Io.Writer,
     recorder: ?*vopr.flight_recorder.Recorder,
 ) !vopr.trace.Trace {
+    return try runMetadataVoprCampaignWithTraces(alloc, cfg, source, raft_trace_writer, null, recorder);
+}
+
+fn runMetadataVoprCampaignWithTraces(
+    alloc: std.mem.Allocator,
+    cfg: MetadataVoprCampaignConfig,
+    source: vopr.choice.Source,
+    raft_trace_writer: ?*std.Io.Writer,
+    ready_trace: ?ReadyTraceExport,
+    recorder: ?*vopr.flight_recorder.Recorder,
+) !vopr.trace.Trace {
     var scratch = try MetadataVoprScratch.init(alloc);
     defer scratch.deinit();
 
@@ -11096,6 +11117,21 @@ fn runMetadataVoprCampaignWithChoicesAndRaftTrace(
             factory.trace_group_id = cfg.metadata_group_id;
             factory.trace_logger = logger.traceLogger();
         }
+    }
+    var ready_writers: [3]ready_trace_writer.ReadyNdjsonTraceWriter = undefined;
+    var lifecycle_writers: [3]lifecycle_trace_writer.LifecycleNdjsonTraceWriter = undefined;
+    if (ready_trace) |export_cfg| {
+        const factories = [_]*TestDescriptorFactory{ &factory_a, &factory_b, &factory_c };
+        for (&ready_writers, &lifecycle_writers, factories, 0..) |*ready_writer, *lifecycle_writer, factory, i| switch (export_cfg.kind) {
+            .ready => {
+                ready_writer.* = .{ .writer = export_cfg.writer, .node = i + 1, .target_node = export_cfg.node };
+                factory.ready_trace = ready_writer.readyTrace();
+            },
+            .lifecycle => {
+                lifecycle_writer.* = .{ .writer = export_cfg.writer, .node = i + 1, .target_node = export_cfg.node };
+                factory.lifecycle_trace = lifecycle_writer.lifecycleTrace();
+            },
+        };
     }
 
     const root_a = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/metadata-vopr-{x}-a", .{ scratch.sub_path, cfg.seed });
@@ -11171,6 +11207,34 @@ fn replayMetadataVoprCampaignWithRaftTrace(
     const cfg = try MetadataVoprCampaignConfig.fromTrace(recorded);
     var replay_source = vopr.choice.Replay{ .records = recorded.choices.items };
     var replayed = try runMetadataVoprCampaignWithChoicesAndRaftTrace(alloc, cfg, replay_source.source(), writer, null);
+    errdefer replayed.deinit();
+    const expected = try recorded.renderAlloc(alloc);
+    defer alloc.free(expected);
+    const actual = try replayed.renderAlloc(alloc);
+    defer alloc.free(actual);
+    if (!std.mem.eql(u8, expected, actual)) return error.MetadataVoprReplayArtifactDiverged;
+    return replayed;
+}
+
+/// Ready pipeline export (`vopr tla --domain raft-ready`): replays a recorded
+/// metadata campaign with RuntimeHooks.ready_trace installed on every host and
+/// writes the observations of `node` (1-based; null = all nodes) to `writer`.
+pub const ReadyTraceExport = struct {
+    writer: *std.Io.Writer,
+    node: ?u64 = 1,
+    /// `.lifecycle` writes HostDeps.lifecycle_trace observations instead
+    /// (`vopr tla --domain host-lifecycle`).
+    kind: enum { ready, lifecycle } = .ready,
+};
+
+pub fn replayMetadataVoprCampaignToReadyTrace(
+    alloc: std.mem.Allocator,
+    recorded: *const vopr.trace.Trace,
+    ready_trace: ReadyTraceExport,
+) !vopr.trace.Trace {
+    const cfg = try MetadataVoprCampaignConfig.fromTrace(recorded);
+    var replay_source = vopr.choice.Replay{ .records = recorded.choices.items };
+    var replayed = try runMetadataVoprCampaignWithTraces(alloc, cfg, replay_source.source(), null, ready_trace, null);
     errdefer replayed.deinit();
     const expected = try recorded.renderAlloc(alloc);
     defer alloc.free(expected);

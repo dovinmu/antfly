@@ -98,6 +98,8 @@ pub const tracing = @import("tracing/mod.zig");
 // Deterministic VOPR contracts, campaign policy, and replay artifacts.
 pub const vopr = @import("vopr");
 pub const domain_vopr = @import("vopr/domain_vopr.zig");
+pub const node_drain_vopr = @import("vopr/node_drain.zig");
+pub const placement_evidence_vopr = @import("vopr/placement_evidence.zig");
 pub const data_server_vopr = @import("vopr/data_server.zig");
 pub const admission_vopr = @import("vopr/admission.zig");
 pub const resource_pressure_vopr = @import("vopr/resource_pressure.zig");
@@ -107,6 +109,7 @@ pub const supervision_vopr = @import("vopr/supervision.zig");
 pub const auth_lifecycle_vopr = @import("vopr/auth_lifecycle.zig");
 pub const serverless_workflow_vopr = @import("vopr/serverless_workflow.zig");
 pub const db_index_races_vopr = @import("vopr/db_index_races.zig");
+pub const derived_trace_vopr = @import("vopr/derived_trace_export.zig");
 pub const provider_boundaries_vopr = @import("vopr/provider_boundaries.zig");
 pub const composed_query_vopr = @import("vopr/composed_query.zig");
 pub const query_embedding_cache_vopr = @import("vopr/query_embedding_cache.zig");

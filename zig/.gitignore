@@ -30,3 +30,5 @@ pkg/inference/onnxruntime/
 
 # Correctness dashboard run store (scripts/correctness-dashboard)
 .correctness-runs/
+# Trace conformance runs (make tla-conformance)
+.tla-conformance/

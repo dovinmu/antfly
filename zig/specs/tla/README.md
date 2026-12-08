@@ -155,10 +155,19 @@ which should be narrowed or given `expect=`.
    collects per-process NDJSON from `ANTFLY_TRACE_DIR`, and replays it through
    `Traceetcdraft.tla` and `storage/db/TraceAntflyTransaction.tla`. These are
    the only models tied to running code.
-4. **Simulator export (planned).** Other `Trace*` modules (for example
-   `metadata/TraceAntflyPlacementReadiness.tla`) define an event vocabulary but
-   have no producer yet. The intended producer is the VOPR simulator. No
-   hand-written fixtures are checked in as implementation evidence.
+4. **Simulator histories.** `make tla-conformance` records
+   VOPR histories, exports each one, and replays it through a Trace module:
+   `distributed-transaction-lifecycle` through
+   `storage/db/TraceAntflyDistributedTransactionRecovery.tla`,
+   `transaction-occ-recovery` through `storage/db/TraceAntflyTransaction.tla`,
+   and the metadata scenario's Raft group through
+   `TraceetcdraftConformance.tla`; see
+   [Trace conformance](#trace-conformance). The same runner checks
+   `metadata/TraceAntflyPlacementReadiness.tla` (domain `placement`) and
+   `metadata/TraceAntflyNodeDrainLifecycle.tla` (domain `drain`), and
+   `raft/TraceAntflyRaftReadyPipeline.tla` (domain `raft-ready`), and
+   `serverless/TraceAntflyServerlessPublication.tla` (domain `serverless`). No hand-written fixtures are checked
+   in as implementation evidence.
 
 Model headers state their correspondence tier: trace-backed (layer 3),
 test-backed (named Zig tests exercise the same rules), or hand-modeled.
@@ -250,6 +259,96 @@ splits the result into bounded segments.
 
 `scripts/ci/zig-tla-verify.sh` runs both pipelines in CI and keeps the traces,
 and the gate's JSON results, as a workflow artifact.
+
+### Trace conformance (simulator histories)
+
+`make tla-conformance` builds `vopr` (skip with `VOPR=<binary>`), records
+`HISTORIES` (default 200) VOPR histories of one scenario with seeds 1..N,
+exports each with `vopr tla --domain transaction`, and runs TLC on the
+`witness` section of the scenario's Trace module, once per distinct export.
+Wired today:
+
+| Scenario | Make variables | Trace module |
+|---|---|---|
+| `distributed-transaction-lifecycle` | (default) | `storage/db/TraceAntflyDistributedTransactionRecovery.tla` |
+| `transaction-occ-recovery` (production `TxnManager`: OCC predicates, intent conflicts, client crash, `recoverTransactions`) | `SCENARIO=transaction-occ TRACE_MODEL_CONFORMANCE=TraceAntflyTransaction` | `storage/db/TraceAntflyTransaction.tla` |
+| `metadata-vopr` Raft group (`vopr tla --domain raft`) | `SCENARIO=metadata DOMAIN=raft TRACE_MODEL_CONFORMANCE=TraceetcdraftConformance VOPR_RUN_ARGS="--transitions 64"` | `TraceetcdraftConformance.tla` (labels and network duplicates over `Traceetcdraft.tla`) |
+| `placement-evidence` (production `mergeHealthyGroupStatuses` over generated store reports), `metadata` | `SCENARIO=placement-evidence DOMAIN=placement TRACE_MODEL_CONFORMANCE=TraceAntflyPlacementReadiness` | `metadata/TraceAntflyPlacementReadiness.tla` |
+| `node-drain` (commands through the production `RaftApplyStore`) | `SCENARIO=node-drain DOMAIN=drain TRACE_MODEL_CONFORMANCE=TraceAntflyNodeDrainLifecycle` | `metadata/TraceAntflyNodeDrainLifecycle.tla` |
+| `serverless-publication` (production publishers, retention and a reader over a simulated object store) | `SCENARIO=serverless-publication DOMAIN=serverless TRACE_MODEL_CONFORMANCE=TraceAntflyServerlessPublication` | `serverless/TraceAntflyServerlessPublication.tla` |
+
+Raft TLC runs take minutes per history, not seconds; keep `HISTORIES` small.
+The run directory `zig/.tla-conformance/<timestamp>-<scenario>/`
+(gitignored) holds the histories, the NDJSON exports, each TLC log and witness,
+`results.jsonl`, and `coverage.json`. `scripts/tla-conformance.py --validate
+<file.ndjson>...` checks existing exports without the simulator.
+
+`SCENARIO=metadata DOMAIN=raft-ready
+TRACE_MODEL_CONFORMANCE=TraceAntflyRaftReadyPipeline` checks the production
+MultiRaft Ready pipeline of one host (node 1; `raft-ready-n<K>` picks another)
+in the metadata VOPR campaign against `raft/AntflyRaftReadyPipeline.tla`
+(synchronous persistence, dynamic groups). The campaign is lightly loaded: it
+reaches the cadence lane's fair pass, inline persistence, apply, restarts and
+group registration, but not the request lane, continuation passes, admission
+denials, membership changes, quarantine, or the asynchronous WAL path.
+`DOMAIN=host-lifecycle TRACE_MODEL_CONFORMANCE=TraceAntflyManagedHostLifecycle`
+checks the same host's replica lifecycle (catalog restore at start, the phased
+reconcile) against `raft/AntflyManagedHostLifecycle.tla`. The campaign only
+admits and publishes groups: retirement, aborts, FK retirement, quarantine and
+backup restore are not reached.
+
+```bash
+make tla-conformance HISTORIES=200
+```
+
+`SCENARIO=managed-index-readiness DOMAIN=derived` records the production
+managed-index readiness history (LSM primary, one dense index, enrichment
+runtime, reopen, repair cancellation) and exports replay journal, derived
+catch-up, repair intent, and enrichment lease and pass events. Two Trace
+modules read that export: `TRACE_MODEL_CONFORMANCE=TraceAntflyDerivedReplay`
+and `TraceAntflyEnrichmentLease` (`storage/db/`). Some seeds hang
+in recording; pass `TIMEOUT=30` so they are reported as errors.
+
+- **Pass**: some behavior of the model produces exactly the logged sequence of
+  participant-record changes, with driver, network, and recovery steps that
+  change no record filled in silently. TLC's shortest such behavior is kept as
+  `witness.json`; each step carries `act`, the model action that produced it.
+  A pass says the code's record transitions were a legal model behavior in
+  that history. It does not say the model's silent steps happened. The
+  distributed scenario calls `TxnManager` directly; it logs driver aborts,
+  phase-two deliveries, and recovery pushes, which pin those record changes
+  to `CAbortC`, `CPhase2`/`CAbortF`, and `RecoverPush`, but the driver and
+  recovery code paths themselves are not executed.
+- **Rejected**: no behavior matches. `first_unmatched` in `results.jsonl` (and
+  `<<"TraceUnmatched", i, name, shard>>` in the TLC log) names the first event,
+  1-based in the export, that no behavior could consume; everything before it
+  was explained. Read the export up to that line, then decide which side is
+  wrong: the Trace module's event mapping, the exporter, or the code. Do not
+  fix a rejection by loosening the mapping until the code path is understood.
+- **Error**: recording, export, or TLC failed before a verdict (`message`).
+
+Each `results.jsonl` record has `id` (`<TraceModel>:h<index>`), `model`,
+`section` (`witness`), `tier` and `kind` (`trace`), `scenario`, `history`,
+`seed`, `events`, `trace_file`, `trace_hash`, `expected` (`pass`), `outcome`
+(`pass`, `rejected`, or `error`), `ok`, `first_unmatched`, TLC's
+`states_generated`/`distinct_states`/`depth`, `wall_seconds`, `tlc_exit`,
+`tlc_cached` (true when an identical export was already checked), `log`, and
+`witness`. `coverage.json` counts, per model action, the witness steps that
+consumed a logged event (`observed`) and the silent steps the witnesses
+needed, and lists actions never used. It reflects one shortest witness per
+export, not every possible explanation.
+
+**HA failover handoff.** `SCENARIO=ha-handoff DOMAIN=ha-handoff
+TRACE_MODEL_CONFORMANCE=TraceAntflyHAFailoverHandoff` runs the
+`ha-lease-handoff` scenario (`pkg/antfly/src/vopr/ha_lease_handoff.zig`):
+the production Lease `Watchdog`, both `public_gate_state.State` gates, the
+mutation barrier, hot-standby `Primary`/`Standby`, the promotion fence and
+`Standby.promote`, on virtual clocks. The scenario plays the Lease service,
+the operator, the HTTP boundary of `RuntimeLeaseWatchdog.poll`,
+`applyDecision`, and the DB commit order. Every model action is logged, so
+the Trace module has no silent steps. `SCENARIO=ha-handoff-colony-wait
+TRACE_SECTION=colony-wait-witness` runs the same scenario with Colony's
+promotion wait (exactly the grace period).
 
 ## Root models
 
