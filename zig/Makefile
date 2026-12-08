@@ -256,6 +256,30 @@ endif
 	  exit 1; \
 	fi
 
+# Correctness dashboard: a read-only web view of TLA+ and VOPR runs recorded
+# under .correctness-runs/. Runs start here, in a terminal, never from the
+# browser. See ../scripts/correctness-dashboard/README.md.
+CORRECTNESS_PY ?= $(UV) run --script
+CORRECTNESS_DIR := ../scripts/correctness-dashboard
+PORT ?= 47821
+SCENARIO ?= metadata
+SEEDS ?= 200
+
+.PHONY: correctness-dashboard correctness-run-tla correctness-run-sim
+correctness-dashboard: ## Serve the correctness dashboard on the Tailscale IPv4 and 127.0.0.1 (PORT=47821; LOCAL=1 for localhost only).
+	@$(CORRECTNESS_PY) $(CORRECTNESS_DIR)/server.py --port $(PORT) $(if $(LOCAL),--local)
+
+correctness-run-tla: tla-tools ## Record a TLA+ run for the dashboard: TIER=<gate|core|fast|heavy|manual|negative> (default gate) or CHECK="<id>...", JOBS=<n>.
+	@$(CORRECTNESS_PY) $(CORRECTNESS_DIR)/run_tla.py $(if $(CHECK),$(foreach c,$(CHECK),--check $(c)),--tier $(or $(TIER),gate)) $(if $(JOBS),--jobs $(JOBS))
+
+correctness-run-sim: ## Record a VOPR campaign for the dashboard: SCENARIO=metadata SEEDS=200 [TRANSITIONS= WORKERS= SEED= POLICY=] (builds vopr unless NO_BUILD=1).
+ifndef NO_BUILD
+	python3 tools/run_bounded_zig_build.py --zig "$(ZIG)" -- build vopr-build $(ZIG_BUILD_FLAGS)
+endif
+	@$(CORRECTNESS_PY) $(CORRECTNESS_DIR)/run_sim.py --scenario $(SCENARIO) --histories $(SEEDS) \
+		$(if $(TRANSITIONS),--transitions $(TRANSITIONS)) $(if $(WORKERS),--workers $(WORKERS)) \
+		$(if $(SEED),--seed $(SEED)) $(if $(POLICY),--policy $(POLICY)) $(if $(DIAGNOSTICS),--diagnostics)
+
 # Zig watch uses fanotify; Docker's default seccomp policy blocks it.
 .PHONY: watch-linux
 watch-linux: WATCH_STEP = query-paging-test

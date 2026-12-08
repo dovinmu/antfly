@@ -38,7 +38,10 @@ The Make targets call `scripts/tla-check.sh`, which can also be run directly
 `--artifacts <dir>` (keep each check's TLC log and counterexample), `--jobs <n>`
 (concurrent TLC runs for fast checks and mutants; default half the CPUs, at
 most 8; core, heavy, and manual checks run one at a time with all workers),
-and `-v` (stream TLC output).
+`--events <path>` (append live JSON Lines events while running: each stage,
+each check's start with its live TLC log path, and each finish with its
+`--json` record), and `-v` (stream TLC output). The correctness dashboard
+(`make correctness-dashboard`, `scripts/correctness-dashboard/`) reads these.
 
 ### Results
 
