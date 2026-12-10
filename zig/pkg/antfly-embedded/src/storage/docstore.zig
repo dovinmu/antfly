@@ -528,6 +528,8 @@ fn writeReplayEntries(alloc: Allocator, txn: anytype, sequence: u64, payload: []
             } else try storeJournalCreditLedger(txn, ledger);
         } else try storeJournalCreditLedger(txn, ledger);
     }
+    const protocol_trace = @import("../tracing/antfly_trace_writer.zig");
+    protocol_trace.protocolEvent("replay.append", &.{ .int("seq", sequence), .bits("hints", mask_all), .flag("shared", !keep_base_layout) });
 }
 // ============================================================================
 // KV types
@@ -1863,7 +1865,9 @@ pub const DocStore = struct {
             if (payload_session) |session| try session.stageReferenceEpoch(self);
             if (payload_session) |session| try session.prepareCommit();
             if (payload_session) |session| session.primary_commit_attempted = true;
+            @import("db/write_stall_trace.zig").sourcePhase("primary_backend_submit");
             const ticket = if (self.runtime) |*runtime| try runtime.commitStaged() else backend_erased.Ticket.alreadyDurable();
+            @import("db/write_stall_trace.zig").sourcePhase("primary_backend_staged");
             return .{
                 .alloc = self.alloc,
                 .batch = self,
@@ -4575,6 +4579,7 @@ pub const DocStore = struct {
 
         try batch.commit();
         committed = true;
+        @import("../tracing/antfly_trace_writer.zig").protocolEvent("replay.retire", &.{ .int("up_to", up_to_sequence), .int("through", plan.stats.retired_through), .int("all_through", plan.deleted_through[0] -| 1), .int("keys", plan.stats.keys_deleted), .flag("done", plan.stats.done) });
         return plan.stats;
     }
 
@@ -4710,6 +4715,11 @@ pub const DocStore = struct {
         var txn = try self.beginReadTxn();
         defer txn.abort();
 
+        return scanPrefixKeysPageTxn(alloc, &txn, prefix, after_key, limit);
+    }
+
+    pub fn scanPrefixKeysPageTxn(alloc: Allocator, txn: *Txn, prefix: []const u8, after_key: ?[]const u8, limit: usize) ![][]u8 {
+        if (limit == 0) return try alloc.dupe([]u8, &.{});
         var cur = try txn.openPhysicalKeyCursorAdapter();
         defer cur.close();
 
