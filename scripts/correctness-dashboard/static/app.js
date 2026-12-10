@@ -63,15 +63,21 @@ function when(t) {
   return d.toDateString() === today.toDateString() ? time : `${d.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
 }
 // Elapsed times tick client-side; the server only pushes when data changes.
-const since = (start, end) => `<span class="tick" data-start="${start || ""}" data-end="${end || ""}">${dur((end || Date.now() / 1000) - start)}</span>`;
+// Run-store values reach innerHTML only as numbers (num, dur, finite) or through esc().
+const finite = (v) => (typeof v === "number" && isFinite(v) ? v : null);
+const since = (start, end) => {
+  start = finite(start); end = finite(end);
+  if (start === null) return "–";
+  return `<span class="tick" data-start="${start}" data-end="${end ?? ""}">${dur((end || Date.now() / 1000) - start)}</span>`;
+};
 
 const STATUS_WORD = {
   pending: "pending", running: "running", pass: "pass", caught: "caught (expected violation)",
   unexpected: "UNEXPECTED", skipped: "not run", passed: "passed", failed: "failed", cancelled: "cancelled",
-  abandoned: "abandoned (runner gone)", error: "error",
+  abandoned: "abandoned (runner gone)", error: "error", unknown: "unknown",
 };
 const GLYPH = { passed: "pass", failed: "unexpected", error: "unexpected", abandoned: "unexpected", cancelled: "skipped" };
-const glyph = (s, cls = "glyph") => `<svg class="${cls}${s === "running" ? " spin" : ""}" aria-hidden="true"><use href="#g-${GLYPH[s] || s}"/></svg>`;
+const glyph = (s, cls = "glyph") => `<svg class="${cls}${s === "running" ? " spin" : ""}" aria-hidden="true"><use href="#g-${esc(GLYPH[s] || s)}"/></svg>`;
 const pill = (s) => `<span class="pill s-${esc(s)}">${glyph(s)}${esc(STATUS_WORD[s] || s)}</span>`;
 
 // --- data flow ----------------------------------------------------------------------
@@ -176,12 +182,12 @@ function runCard(r) {
   const c = r.counts || {};
   let facts;
   if (r.kind === "tla") {
-    facts = [`${num(p.done)} / ${num(p.total)} checks`, c.unexpected ? `<span class="s-unexpected">${c.unexpected} unexpected</span>` : null,
-      c.running ? `${c.running} running` : null, r.status === "running" && r.stage ? `stage: ${esc(r.stage)}` : null];
+    facts = [`${num(p.done)} / ${num(p.total)} checks`, c.unexpected ? `<span class="s-unexpected">${num(c.unexpected)} unexpected</span>` : null,
+      c.running ? `${num(c.running)} running` : null, r.status === "running" && r.stage ? `stage: ${esc(r.stage)}` : null];
   } else {
     const prm = r.params || {};
-    facts = [`${num(p.done)} / ${num(p.total)} histories`, r.findings ? `<span class="s-unexpected">${r.findings} findings</span>` : "0 findings",
-      prm.workers ? `${prm.workers} workers` : null];
+    facts = [`${num(p.done)} / ${num(p.total)} histories`, r.findings ? `<span class="s-unexpected">${num(r.findings)} findings</span>` : "0 findings",
+      prm.workers ? `${num(prm.workers)} workers` : null];
   }
   return `<a class="runcard" href="#run=${encodeURIComponent(r.id)}" data-key="card-${esc(r.id)}">
     <div class="row1"><span class="title">${esc(r.title || r.id)}</span>${pill(r.status)}${r.sample ? `<span class="pill s-pending">sample data</span>` : ""}</div>
@@ -216,9 +222,12 @@ function renderRun() {
   if (r.error) return `<a class="back" href="#/">All runs</a><p>${esc(r.error)}</p>`;
   $("#where").textContent = r.title || r.id;
   const git = r.git || {};
+  const bin = r.binary || null;
   const head = `<a class="back" href="#/" data-key="back">All runs</a>
     <div class="row1"><h1>${esc(r.title)} ${pill(r.status)}</h1></div>
-    <p class="sub mono">${esc(r.id)} · ${esc(git.branch || "")}@${esc(git.rev || "")}${git.dirty ? " (dirty)" : ""} · started ${when(r.started)} · elapsed ${since(r.started, r.finished)}${r.exit_code !== null && r.exit_code !== undefined ? ` · exit ${r.exit_code}` : ""}</p>
+    <p class="sub mono">${esc(r.id)} · <span title="git state of the checkout when the run started; it identifies the source tree, not the executable">checkout ${esc(git.branch || "")}@${esc(git.rev || "")}${git.dirty ? " (dirty)" : ""}</span>${bin && finite(bin.built) ? ` · vopr binary built ${when(bin.built)}` : ""} · started ${when(r.started)} · elapsed ${since(r.started, r.finished)}${Number.isInteger(r.exit_code) ? ` · exit ${num(r.exit_code)}` : ""}</p>
+    ${bin && bin.older_than_commit ? `<p class="notice">The vopr binary is older than the checked-out commit (it was not rebuilt, e.g. <code>NO_BUILD=1</code>), so it may not contain that commit. These results are evidence for whatever source the binary was built from, not necessarily for <code>${esc(git.rev || "")}</code>.</p>` : ""}
+    ${r.status === "failed" && (r.verdict_reasons || []).length ? `<p class="notice">Failed because: ${r.verdict_reasons.map(esc).join("; ")}</p>` : ""}
     ${r.sample ? `<p class="notice">Sample data: this run directory was recorded or assembled for demonstration, not produced by a live run.</p>` : ""}
     ${r.status === "abandoned" ? `<p class="notice">The runner process is gone but never recorded an end state (killed, or the machine restarted). Results below are whatever it wrote before that.</p>` : ""}`;
   const body = r.kind === "tla" ? renderTla(r) : renderSim(r);
@@ -238,7 +247,7 @@ function chip(c) {
   const sel = state.selected === c.id;
   const word = STATUS_WORD[c.status] || c.status;
   const extra = c.status === "unexpected" && c.reason ? `: ${c.reason}` : "";
-  return `<button class="chip s-${c.status} kind-${c.kind}" data-check="${esc(c.id)}" data-key="chip-${esc(c.id)}"
+  return `<button class="chip s-${esc(c.status)} kind-${esc(c.kind)}" data-check="${esc(c.id)}" data-key="chip-${esc(c.id)}"
     aria-expanded="${sel}" title="${esc(c.id)}: ${esc(word)}${esc(extra)}" aria-label="${esc(c.id)}: ${esc(word)}${esc(extra)}">${glyph(c.status)}<span class="lbl">${esc(shortLabel(c))}</span></button>`;
 }
 
@@ -345,25 +354,30 @@ function renderCheckDetail(c) {
 
 function renderCex() {
   const cx = state.cex;
-  if (!cx || cx.id !== state.selected) return `<p class="muted">Loading counterexample…</p>`;
+  if (!cx || cx.id !== state.selected || cx.runId !== state.runId) return `<p class="muted">Loading counterexample…</p>`;
   if (cx.error) return `<p class="s-unexpected">${esc(cx.error)}</p>`;
   const d = cx.data;
   const steps = d.steps || [];
   const lastIdx = steps.length - 1;
   const items = steps.map((s, i) => {
     if (s.gap) return `<li class="step"><span class="n">…</span><span class="muted">${esc(s.action)}</span></li>`;
-    if (s.back_to) return `<li class="step"><span class="n">↺</span><span class="act">${esc(s.action)}</span> <span class="muted">loops back to state ${s.back_to} (lasso: the behavior repeats forever)</span></li>`;
+    if (s.stuttering) return `<li class="step"><span class="n">↺</span><span class="act">Stuttering</span> <span class="muted">${s.stutters_at ? `state ${num(s.stutters_at)} repeats` : "the last state repeats"} forever: no further step is taken</span></li>`;
+    if (s.back_to) return `<li class="step"><span class="n">↺</span><span class="act">${esc(s.action)}</span> <span class="muted">loops back to state ${num(s.back_to)} (lasso: the behavior repeats forever)</span></li>`;
     const changes = s.initial ? "" : s.changed.length ? `<div class="changes">${s.changed.map((ch) => changeRows(ch)).join("")}</div>` : `<div class="muted">no variable changed (stuttering step)</div>`;
     const full = `<details class="full" data-key="full-${esc(state.selected)}-${i}"><summary>${s.initial ? "initial state" : "full state"} (${Object.keys(s.state).length} variables)</summary><div class="changes">${Object.entries(s.state).map(([k, v]) => `<span class="var">${esc(k)}</span><span class="val">${esc(v)}</span>`).join("")}</div></details>`;
-    return `<li class="step${i === lastIdx ? " last" : ""}"><span class="n">${s.n ?? ""}</span><span class="act">${esc(s.action)}</span>${s.location ? `<span class="loc">${esc(s.location)}</span>` : ""}${changes}${full}</li>`;
+    return `<li class="step${i === lastIdx ? " last" : ""}"><span class="n">${s.n === null || s.n === undefined ? "" : num(s.n)}</span><span class="act">${esc(s.action)}</span>${s.location ? `<span class="loc">${esc(s.location)}</span>` : ""}${changes}${full}</li>`;
   }).join("");
   const verdict = d.kind === "mutant"
     ? (d.violated === d.expected_property || !d.expected_property ? `Mutant caught: violated <code>${esc(d.violated)}</code>` : `Violated <code>${esc(d.violated)}</code>, expected <code>${esc(d.expected_property)}</code>`)
     : `Violated <code>${esc(d.violated)}</code>`;
   const loop = steps.find((s) => s.back_to);
-  const how = loop
-    ? `the behavior loops back to state ${loop.back_to} forever without satisfying the property (a lasso)`
-    : "the last state violates the property";
+  const stutter = steps.find((s) => s.stuttering);
+  let how = "the last state violates the property";
+  if (loop) {
+    how = `the behavior loops back to state ${num(loop.back_to)} forever without satisfying the property (a lasso)`;
+  } else if (stutter) {
+    how = `the behavior stops changing after state ${stutter.stutters_at ? num(stutter.stutters_at) : "the last state"} and stutters there forever; that infinite behavior violates the property (no single state is a violation)`;
+  }
   return `<div class="cex"><div class="cex-head"><strong>${verdict}</strong><span class="muted">${steps.filter((s) => s.n).length} states · changed variables shown per step; ${how}</span></div>
     ${d.errors && d.errors.length ? `<p class="muted mono">${d.errors.map(esc).join("<br>")}</p>` : ""}<ol class="steps">${items}</ol></div>`;
 }
@@ -390,18 +404,20 @@ function renderSim(r) {
     tile("Throughput", `${d.recent_per_min.toFixed(d.recent_per_min < 10 ? 1 : 0)} <small>histories/min</small>`),
     tile("Retained (novel)", num(d.retained_known)),
     tile("Transitions", camp ? compact(camp.transitions) : `${compact(d.transitions_known)} <small>in retained</small>`),
-    tile("Faults injected", `${compact(d.faults_known)} <small>in retained</small>`),
+    tile("Faults injected", d.faults_uncounted
+      ? `${compact(d.faults_known)} <small>in ${num(d.retained_known - d.faults_uncounted)} of ${num(d.retained_known)} retained; ${num(d.faults_uncounted)} too large to count</small>`
+      : `${compact(d.faults_known)} <small>in retained</small>`),
   ].join("");
   let out = `${progressBar(r)}<div class="tiles">${tiles}</div>
     <p class="muted">Scenario <strong>${esc(prm.scenario)}</strong> · base seed <code>${esc(prm.seed)}</code> · ${esc(prm.workers)} workers · policy ${esc(prm.policy)} · transition budget ${prm.transitions ? num(prm.transitions) : "scenario default"}${prm.diagnostics ? "" : " · diagnostics deferred"} · ${num(c.completed_duplicate || 0)} histories added no new coverage (deduplicated)</p>`;
 
   if (r.status !== "running" && d.total && d.done < d.total) {
-    out += `<p class="notice">The campaign ended after ${num(d.done)} of ${num(d.total)} histories.${(c.harness_error || 0) ? ` A harness error stops the worker that hit it; ${num(c.harness_error)} of ${num(prm.workers)} workers stopped this way.` : ""}</p>`;
+    out += `<p class="notice">The campaign ended after ${num(d.done)} of ${num(d.total)} histories.${(c.harness_error || 0) ? ` A harness error stops the worker that hit it; ${num(c.harness_error)} of ${num(prm.workers)} workers stopped this way.` : ""}${(c.interrupted || 0) ? ` ${num(c.interrupted)} histories were still recording or replaying when it stopped and never finished.` : ""}</p>`;
   }
   if (d.failures.length || d.errors.length) {
     out += `<h2 class="s-unexpected">Findings</h2><div class="panel scroll"><table class="t"><thead><tr><th>History</th><th>Seed</th><th>What failed</th><th>Replay</th></tr></thead><tbody>${d.failures.map((f) =>
       `<tr><td class="num">${num(f.history)}</td><td><code>0x${esc(f.seed)}</code></td><td>${f.phase === "replay_diverged" ? "<strong>exact replay diverged</strong>" : ""}${f.phase === "harness_error" ? `<strong>harness error</strong><div class="mono">${esc(f.error)}</div>` : ""}${(f.failures || []).map((x) => `<div>${esc(x.class)} ${x.property ? `<code>${esc(x.property)}</code>` : ""} <span class="muted">${esc(x.identity || "")}</span> <span class="faint mono">fp ${esc(x.fingerprint)}</span></div>`).join("") || (f.transitions !== null && f.transitions !== undefined ? `<span class="muted">${num(f.transitions)} transitions</span>` : "")}</td>
-       <td>${f.replay.map((cmd, i) => `<div class="cmd"><code>${esc(cmd)}</code><button class="btn" data-copy="${esc(cmd)}" data-key="copy-${f.history}-${i}">Copy</button></div>`).join("") || (f.phase === "harness_error"
+       <td>${f.replay.map((cmd, i) => `<div class="cmd"><code>${esc(cmd)}</code><button class="btn" data-copy="${esc(cmd)}" data-key="copy-${esc(f.history)}-${i}">Copy</button></div>`).join("") || (f.phase === "harness_error"
          ? `<span class="muted">No trace was written. A campaign history can be a mutation of earlier corpus entries, so its seed alone may not reproduce it; rerun the same campaign (command below) to reproduce.</span>`
          : `<span class="muted">trace not retained</span>`)}</td></tr>`).join("")}
       ${d.errors.map((e) => `<tr><td colspan="4" class="mono">${esc(e.line)}</td></tr>`).join("")}</tbody></table></div>`;
@@ -412,9 +428,10 @@ function renderSim(r) {
   out += `<div class="two"><section><h2>Throughput</h2><div class="panel">${throughputChart(d.throughput, r)}</div></section>
     <section><h2>Faults injected, by kind</h2><div class="panel">${fk.length ? `<div class="hbars">${fk.map(([k, n]) =>
       `<span class="name" title="${esc(k)}">${esc(k)}</span><span class="track"><span class="fill" style="width:${(100 * n) / fmax}%;display:block"></span></span><span class="num">${num(n)}</span>`).join("")}</div>
-      <p class="faint">Counted from the ${num(d.retained_known)} retained histories (new coverage or a finding); the campaign deletes the others before they can be read.</p>` : `<p class="muted">No retained histories yet.</p>`}</div></section></div>`;
+      <p class="faint">Counted from ${d.faults_uncounted ? `${num(d.retained_known - d.faults_uncounted)} of ` : ""}the ${num(d.retained_known)} retained histories (new coverage or a finding); the campaign deletes the others before they can be read.${d.faults_uncounted ? ` ${num(d.faults_uncounted)} retained traces were too large to scan for faults and are not included.` : ""}</p>`
+      : d.faults_uncounted ? `<p class="muted">${num(d.faults_uncounted)} retained traces were too large to scan for faults; none counted.</p>` : `<p class="muted">No retained histories yet.</p>`}</div></section></div>`;
 
-  if (d.in_flight.length) {
+  if (r.status === "running" && d.in_flight.length) {
     out += `<h2>In flight</h2><div class="panel running-list">${d.in_flight.map((h) =>
       `<div class="running-item">${glyph("running")}<span class="mono">history ${num(h.history)}</span><code>0x${esc(h.seed)}</code><span class="muted">${esc(h.phase)}</span><span>${since(h.started || h.t)}</span></div>`).join("")}</div>`;
   }
@@ -466,20 +483,29 @@ function niceMax(v) {
 // --- interactions -----------------------------------------------------------------------
 async function loadPanel() {
   if (!state.selected || !state.panel) return;
-  const id = state.selected;
-  const base = `/api/runs/${encodeURIComponent(state.runId)}/check/${encodeURIComponent(id)}`;
+  const id = state.selected, runId = state.runId, panel = state.panel;
+  // A response is used only if the same run, check, and panel are still showing;
+  // a slow response for a check the user has left is dropped.
+  const current = () => state.runId === runId && state.selected === id && state.panel === panel;
+  const base = `/api/runs/${encodeURIComponent(runId)}/check/${encodeURIComponent(id)}`;
   try {
-    if (state.panel === "cex" && (!state.cex || state.cex.id !== id)) {
+    if (panel === "cex" && (!state.cex || state.cex.id !== id || state.cex.runId !== runId)) {
       const res = await fetch(base + "/counterexample");
-      state.cex = res.ok ? { id, data: await res.json() } : { id, error: `could not load counterexample (${res.status})` };
+      const cex = res.ok ? { id, runId, data: await res.json() } : { id, runId, error: `could not load counterexample (${res.status})` };
+      if (!current()) return;
+      state.cex = cex;
       render();
-    } else if (state.panel === "log" && state.logText === null) {
+    } else if (panel === "log" && state.logText === null) {
       const res = await fetch(base + "/log");
-      state.logText = await res.text();
+      const text = await res.text();
+      if (!current()) return;
+      state.logText = text;
       render();
     }
   } catch (err) {
-    state.cex = { id, error: String(err) };
+    if (!current()) return;
+    if (panel === "cex") state.cex = { id, runId, error: String(err) };
+    else state.logText = String(err);
     render();
   }
 }

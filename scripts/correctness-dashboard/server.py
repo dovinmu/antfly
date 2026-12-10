@@ -171,7 +171,9 @@ class Handler(BaseHTTPRequestHandler):
         if len(parts) == 1:
             self._json(runview.run_view(run_dir, True))
         elif len(parts) == 2 and parts[1] == "output":
-            self._send(200, runview.tail_text(run_dir / "output.log", 24000).encode(), "text/plain; charset=utf-8")
+            log = runview.run_file(run_dir, "output.log")
+            body = runview.tail_text(log, 24000) if log else "(output.log is outside the run directory; not shown)\n"
+            self._send(200, body.encode(), "text/plain; charset=utf-8")
         elif len(parts) == 4 and parts[1] == "check" and parts[3] in ("counterexample", "log"):
             rec = runview.check_record(run_dir, parts[2])
             if rec is None:

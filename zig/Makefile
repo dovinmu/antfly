@@ -266,7 +266,10 @@ CORRECTNESS_DIR := ../scripts/correctness-dashboard
 PORT ?= 47821
 SEEDS ?= 200
 
-.PHONY: correctness-dashboard correctness-run-tla correctness-run-sim
+.PHONY: correctness-dashboard correctness-dashboard-test correctness-run-tla correctness-run-sim
+correctness-dashboard-test: ## Unit-test the correctness dashboard (verdicts, run-store containment, meta.json validation).
+	@$(CORRECTNESS_PY) $(CORRECTNESS_DIR)/test_dashboard.py
+
 correctness-dashboard: ## Serve the correctness dashboard on the Tailscale IPv4 and 127.0.0.1 (PORT=47821; LOCAL=1 for localhost only).
 	@$(CORRECTNESS_PY) $(CORRECTNESS_DIR)/server.py --port $(PORT) $(if $(LOCAL),--local)
 

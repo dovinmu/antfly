@@ -59,9 +59,11 @@ class JsonlTail:
             return self.records
         for raw in chunk[: end + 1].splitlines():
             try:
-                self.records.append(json.loads(raw))
+                rec = json.loads(raw)
             except ValueError:
-                pass
+                continue
+            if isinstance(rec, dict):  # run-store data: keep only objects
+                self.records.append(rec)
         self.offset += end + 1
         return self.records
 
@@ -92,24 +94,73 @@ def tail_text(path: Path, max_bytes: int = 16384) -> str:
 def inside(path: Path, *roots: Path) -> bool:
     try:
         real = path.resolve()
-    except OSError:
+    except (OSError, RuntimeError):
         return False
     return any(real == r or r in real.parents for r in roots)
 
 
+def run_file(run_dir: Path, name: str) -> Path | None:
+    """<run_dir>/<name>, or None if it resolves (through symlinks) outside the
+    run directory. Every run-store file the server reads goes through here, so
+    a symlink planted in a copied run cannot expose files elsewhere."""
+    p = run_dir / name
+    try:
+        root = run_dir.resolve()
+    except (OSError, RuntimeError):
+        return None
+    return p if inside(p, root) and p.resolve() != root else None
+
+
+def read_run_json(run_dir: Path, name: str, default=None):
+    p = run_file(run_dir, name)
+    return runstore.read_json(p, default) if p else default
+
+
+def run_jsonl(run_dir: Path, name: str) -> list[dict]:
+    p = run_file(run_dir, name)
+    return jsonl(p) if p else []
+
+
+def num_or_none(v):
+    """A JSON number from run-store data, or None (bools and strings rejected)."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def int_or_none(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def str_or_none(v):
+    return v if isinstance(v, str) else None
+
+
 # --- run status --------------------------------------------------------------------------
 
+STATUSES = frozenset({"running", "passed", "failed", "cancelled", "error"})
+
+
 def run_status(meta: dict) -> str:
-    status = meta.get("status", "unknown")
+    status = meta.get("status")
+    if status not in STATUSES:
+        return "unknown"
     if status == "running" and meta.get("host") == socket.gethostname() and not runstore.pid_alive(meta.get("runner_pid")):
         return "abandoned"
     return status
 
 
+def _store_root() -> Path | None:
+    try:
+        return runstore.runs_dir().resolve()
+    except (OSError, RuntimeError):
+        return None
+
+
 def list_runs(limit: int = 60) -> list[Path]:
     base = runstore.runs_dir()
+    root = _store_root()
     try:
-        dirs = [p for p in base.iterdir() if p.is_dir() and runstore.RUN_ID_RE.match(p.name)]
+        dirs = [p for p in base.iterdir() if p.is_dir() and runstore.RUN_ID_RE.match(p.name)
+                and root is not None and inside(p, root)]
     except OSError:
         return []
     dirs.sort(key=lambda p: p.name.split("-", 1)[1], reverse=True)
@@ -120,7 +171,11 @@ def run_path(run_id: str) -> Path | None:
     if not runstore.RUN_ID_RE.match(run_id or ""):
         return None
     p = runstore.runs_dir() / run_id
-    return p if (p / "meta.json").is_file() else None
+    root = _store_root()
+    if root is None or not inside(p, root):
+        return None
+    meta = run_file(p, "meta.json")
+    return p if meta is not None and meta.is_file() else None
 
 
 # --- TLA ---------------------------------------------------------------------------------------
@@ -155,7 +210,7 @@ def classify(result: dict) -> tuple[str, str]:
 
 
 def live_progress(log: str | None, run_dir: Path) -> dict | None:
-    if not log:
+    if not isinstance(log, str) or not log:
         return None
     path = Path(log)
     if not inside(path, GENERATED, run_dir.resolve()):
@@ -180,10 +235,14 @@ def sort_key_check(c: dict) -> tuple:
 
 
 def tla_detail(run_dir: Path, meta: dict) -> dict:
-    plan = runstore.read_json(run_dir / "plan.json", []) or []
-    events = jsonl(run_dir / "events.jsonl")
+    plan = read_run_json(run_dir, "plan.json", [])
+    if not isinstance(plan, list):
+        plan = []
+    events = run_jsonl(run_dir, "events.jsonl")
     checks: dict[str, dict] = {}
     for row in plan:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str):
+            continue
         checks[row["id"]] = {"id": row["id"], "model": row.get("model"), "section": row.get("section"),
                              "tier": row.get("tier"), "kind": row.get("kind"),
                              "expected_property": None if row.get("expect") in (None, "-") else row["expect"],
@@ -195,22 +254,24 @@ def tla_detail(run_dir: Path, meta: dict) -> dict:
             stage = ev.get("name")
             continue
         cid = ev.get("id")
-        if not cid:
+        if not isinstance(cid, str) or not cid:
             continue
         c = checks.setdefault(cid, {"id": cid, "status": "pending", "unplanned": True})
         if kind == "start":
-            c.update(status="running", started=ev.get("t"), workers=ev.get("workers"), live_log=ev.get("log"))
+            c.update(status="running", started=num_or_none(ev.get("t")), workers=ev.get("workers"),
+                     live_log=ev.get("log"))
         elif kind == "finish":
-            res = ev.get("result") or {}
+            res = ev.get("result")
+            res = res if isinstance(res, dict) else {}
             c["result"] = res
-            c["finished"] = ev.get("t")
+            c["finished"] = num_or_none(ev.get("t"))
             for k in ("model", "section", "tier", "kind", "expected_property"):
                 if res.get(k) is not None:
                     c[k] = res[k]
             c["status"], c["reason"] = classify(res)
     # Results written at the end are authoritative for anything events missed.
-    for res in jsonl(run_dir / "results.jsonl"):
-        c = checks.get(res.get("id"))
+    for res in run_jsonl(run_dir, "results.jsonl"):
+        c = checks.get(res.get("id")) if isinstance(res.get("id"), str) else None
         if c is not None and "result" not in c:
             c["result"] = res
             c["status"], c["reason"] = classify(res)
@@ -225,10 +286,10 @@ def tla_detail(run_dir: Path, meta: dict) -> dict:
             c["status"], c["reason"] = "skipped", f"not run (run {status})"
         c.pop("live_log", None)
         r = c.get("result") or {}
-        c["distinct_states"] = r.get("distinct_states")
-        c["states_generated"] = r.get("states_generated")
-        c["depth"] = r.get("depth")
-        c["wall_seconds"] = r.get("wall_seconds")
+        c["distinct_states"] = num_or_none(r.get("distinct_states"))
+        c["states_generated"] = num_or_none(r.get("states_generated"))
+        c["depth"] = num_or_none(r.get("depth"))
+        c["wall_seconds"] = num_or_none(r.get("wall_seconds"))
         c["has_counterexample"] = bool(r.get("counterexample"))
         c["has_log"] = bool(r.get("log"))
         c.pop("result", None)
@@ -259,17 +320,17 @@ def tla_detail(run_dir: Path, meta: dict) -> dict:
 
 
 def check_record(run_dir: Path, check_id: str) -> dict | None:
-    for ev in reversed(jsonl(run_dir / "events.jsonl")):
+    for ev in reversed(run_jsonl(run_dir, "events.jsonl")):
         if ev.get("event") == "finish" and ev.get("id") == check_id:
             return ev.get("result") or {}
-    for res in jsonl(run_dir / "results.jsonl"):
+    for res in run_jsonl(run_dir, "results.jsonl"):
         if res.get("id") == check_id:
             return res
     return None
 
 
 def artifact_path(run_dir: Path, value: str | None) -> Path | None:
-    if not value:
+    if not isinstance(value, str) or not value:
         return None
     p = Path(value)
     return p if inside(p, run_dir.resolve()) and p.is_file() else None
@@ -338,10 +399,16 @@ def parse_log_trace(text: str) -> tuple[list[dict], list[str]]:
         if m or b:
             if b:
                 cur = {"n": None, "back_to": int(b.group(1)), "label": (b.group(2) or "").strip(), "vars": {}}
+            elif m.group(2).strip().lower().startswith("stuttering"):
+                # TLC's "State N: Stuttering": from state N-1 the behavior takes
+                # no further step, forever. It is not a state of its own.
+                cur = {"n": None, "stuttering": True, "label": "Stuttering", "vars": {}}
             else:
                 cur = {"n": int(m.group(1)), "label": m.group(2).strip(), "vars": {}}
             states.append(cur)
             var = None
+            if cur.get("stuttering"):
+                cur = None  # it has no variables; TLC's next lines are status text
             continue
         if cur is None:
             continue
@@ -404,6 +471,11 @@ def counterexample(run_dir: Path, check_id: str) -> dict | None:
             n = st["n"]
             jstate = json_states[n - 1] if n and 0 < n <= len(json_states) else None
             jprev = json_states[n - 2] if n and 2 <= n <= len(json_states) else None
+            if st.get("stuttering"):
+                prev_n = next((x["n"] for x in reversed(log_states[:i]) if x.get("n")), None)
+                steps.append({"n": None, "stuttering": True, "stutters_at": prev_n, "action": "Stuttering",
+                              "location": None, "changed": [], "state": {}})
+                continue
             if st.get("back_to"):
                 action, loc = parse_label(st["label"]) if st["label"] else ("(loop)", None)
                 steps.append({"n": None, "back_to": st["back_to"], "action": action, "location": loc,
@@ -461,32 +533,43 @@ TERMINAL = runstore.SIM_TERMINAL_PHASES
 
 def sim_detail(run_dir: Path, meta: dict) -> dict:
     params = meta.get("params") or {}
-    events = jsonl(run_dir / "events.jsonl")
+    events = run_jsonl(run_dir, "events.jsonl")
     hist: dict[int, dict] = {}
     errors = []
     done_times: list[float] = []
     transitions_known = faults_known = 0
     fault_kinds: dict[str, int] = {}
     for ev in events:
+        t = num_or_none(ev.get("t"))
         if ev.get("event") == "error":
-            errors.append({"t": ev.get("t"), "line": ev.get("line")})
+            errors.append({"t": t, "line": str_or_none(ev.get("line")) or ""})
             continue
-        if ev.get("event") != "history":
+        hn = int_or_none(ev.get("history"))
+        if ev.get("event") != "history" or hn is None:
             continue
-        h = hist.setdefault(ev.get("history"), {"history": ev.get("history"), "seed": ev.get("seed")})
-        if ev.get("phase") == "recording" and "started" not in h:
-            h["started"] = ev.get("t")
-        h["phase"] = ev.get("phase")
-        h["t"] = ev.get("t")
-        if ev.get("phase") in TERMINAL:
-            done_times.append(ev.get("t") or 0)
-            for k in ("transitions", "faults", "failures", "trace", "transition_budget"):
-                if k in ev:
+        phase = str_or_none(ev.get("phase"))
+        h = hist.setdefault(hn, {"history": hn, "seed": str_or_none(ev.get("seed"))})
+        if phase == "recording" and "started" not in h:
+            h["started"] = t
+        h["phase"] = phase
+        h["t"] = t
+        if phase in TERMINAL:
+            done_times.append(t or 0)
+            for k in ("transitions", "faults", "transition_budget"):
+                if num_or_none(ev.get(k)) is not None:
                     h[k] = ev[k]
-            transitions_known += ev.get("transitions") or 0
-            faults_known += ev.get("faults") or 0
-            for k, n in (ev.get("fault_kinds") or {}).items():
-                fault_kinds[k] = fault_kinds.get(k, 0) + n
+            if isinstance(ev.get("trace"), str):
+                h["trace"] = ev["trace"]
+            if isinstance(ev.get("failures"), list):
+                h["failures"] = [f for f in ev["failures"] if isinstance(f, dict)]
+            if ev.get("faults_uncounted") or (h.get("trace") and "faults" not in h):
+                h["faults_uncounted"] = True  # trace too large to scan for faults
+            transitions_known += num_or_none(ev.get("transitions")) or 0
+            faults_known += num_or_none(ev.get("faults")) or 0
+            kinds = ev.get("fault_kinds")
+            for k, n in (kinds.items() if isinstance(kinds, dict) else ()):
+                if num_or_none(n) is not None:
+                    fault_kinds[k] = fault_kinds.get(k, 0) + n
     # A harness error ends that history (and its worker) without a final
     # progress phase; attach the error line to the history it names.
     for e in errors:
@@ -498,11 +581,17 @@ def sim_detail(run_dir: Path, meta: dict) -> dict:
                 done_times.append(e.get("t") or 0)
             h["error"] = e["line"]
             e["history"] = h["history"]
+    # A history still recording or replaying when the run stopped will never
+    # finish: show it as interrupted, not in flight.
+    if run_status(meta) != "running":
+        for h in hist.values():
+            if h.get("phase") in ("recording", "replaying"):
+                h["phase"] = "interrupted"
     counts = {"recording": 0, "replaying": 0, "completed_clean": 0, "completed_finding": 0,
-              "completed_duplicate": 0, "replay_diverged": 0, "harness_error": 0}
+              "completed_duplicate": 0, "replay_diverged": 0, "harness_error": 0, "interrupted": 0}
     for h in hist.values():
         counts[h.get("phase")] = counts.get(h.get("phase"), 0) + 1
-    hints = meta.get("replay_hint") or {}
+    hints = meta["replay_hint"]  # clean_meta keeps only string values
     failures = []
     for h in sorted(hist.values(), key=lambda h: h["history"]):
         if h.get("phase") not in ("completed_finding", "replay_diverged", "harness_error"):
@@ -529,12 +618,18 @@ def sim_detail(run_dir: Path, meta: dict) -> dict:
         if 0 <= i < nb:
             rates[i] += 1
     recent = [t for t in done_times if t >= end - 60]
-    summary = runstore.read_json(run_dir / "summary.json")
-    if summary and isinstance(summary.get("results"), dict):
-        summary = dict(summary)
-        res = summary.pop("results")
-        summary["results_brief"] = {k: res.get(k) for k in ("source_revision", "optimize", "target", "corpus_entries")
-                                    if k in res}
+    summary = read_run_json(run_dir, "summary.json")
+    if isinstance(summary, dict):
+        campaign, props = summary.get("campaign"), summary.get("properties")
+        summary = dict(summary,
+                       campaign=campaign if isinstance(campaign, dict) else None,
+                       properties=[x for x in props if isinstance(x, dict)] if isinstance(props, list) else [])
+        if isinstance(summary.get("results"), dict):
+            res = summary.pop("results")
+            summary["results_brief"] = {k: res.get(k) for k in ("source_revision", "optimize", "target",
+                                                                "corpus_entries") if k in res}
+    else:
+        summary = None
     return {
         "counts": counts,
         "done": sum(counts.get(k, 0) for k in TERMINAL) + counts["harness_error"],
@@ -543,6 +638,9 @@ def sim_detail(run_dir: Path, meta: dict) -> dict:
         "faults_known": faults_known,
         "fault_kinds": sorted(fault_kinds.items(), key=lambda kv: -kv[1])[:12],
         "retained_known": sum(1 for h in hist.values() if h.get("trace")),
+        # Retained traces whose faults were not counted (too large to scan):
+        # faults_known excludes them, and the UI says so.
+        "faults_uncounted": sum(1 for h in hist.values() if h.get("faults_uncounted")),
         "failures": failures,
         "errors": [e for e in errors if "history" not in e][-20:],
         "in_flight": in_flight[:24],
@@ -554,15 +652,52 @@ def sim_detail(run_dir: Path, meta: dict) -> dict:
 
 # --- overview -------------------------------------------------------------------------------
 
+def _scalar(v) -> bool:
+    return v is None or isinstance(v, (str, int, float, bool))
+
+
+def clean_meta(raw, run_id: str) -> dict | None:
+    """meta.json with every field the dashboard uses checked for type. The run
+    store may hold copied or hand-edited runs, so nothing in it is trusted to
+    be the type the runners write; a field of the wrong type becomes None.
+    Returns None when the file is not a run record at all."""
+    if not isinstance(raw, dict) or raw.get("kind") not in ("tla", "sim"):
+        return None
+    git = raw.get("git") if isinstance(raw.get("git"), dict) else {}
+    params = raw.get("params") if isinstance(raw.get("params"), dict) else {}
+    command = raw.get("command")
+    reasons = raw.get("verdict_reasons")
+    hint = raw.get("replay_hint") if isinstance(raw.get("replay_hint"), dict) else {}
+    pid = int_or_none(raw.get("runner_pid"))
+    return {
+        "id": run_id,  # the directory name, already matched against RUN_ID_RE
+        "kind": raw["kind"],
+        "title": str_or_none(raw.get("title")),
+        "params": {k: v for k, v in params.items() if isinstance(k, str) and _scalar(v)},
+        "started": num_or_none(raw.get("started")),
+        "finished": num_or_none(raw.get("finished")),
+        "exit_code": int_or_none(raw.get("exit_code")),
+        "status": raw.get("status") if raw.get("status") in STATUSES else None,
+        "host": str_or_none(raw.get("host")),
+        "runner_pid": pid if pid is not None and pid > 0 else None,
+        "git": {"rev": str_or_none(git.get("rev")), "branch": str_or_none(git.get("branch")),
+                "dirty": git.get("dirty") is True, "commit_time": num_or_none(git.get("commit_time"))},
+        "command": [c for c in command if isinstance(c, str)] if isinstance(command, list) else [],
+        "sample": raw.get("sample") is True,
+        "binary_older_than_commit": raw.get("binary_older_than_commit") is True,
+        "verdict_reasons": [r for r in reasons if isinstance(r, str)] if isinstance(reasons, list) else [],
+        "replay_hint": {k: v for k, v in hint.items() if isinstance(v, str)},
+    }
+
+
 def run_view(run_dir: Path, detail: bool) -> dict | None:
-    meta = runstore.read_json(run_dir / "meta.json")
+    meta = clean_meta(read_run_json(run_dir, "meta.json"), run_dir.name)
     if not meta:
         return None
-    view = {k: meta.get(k) for k in ("id", "kind", "title", "params", "started", "finished", "exit_code", "git",
-                                      "host", "command")}
+    view = {k: meta[k] for k in ("id", "kind", "title", "params", "started", "finished", "exit_code", "git",
+                                 "host", "command", "verdict_reasons", "sample")}
     view["status"] = run_status(meta)
-    view["sample"] = bool(meta.get("sample"))
-    if meta.get("kind") == "tla":
+    if meta["kind"] == "tla":
         d = tla_detail(run_dir, meta)
         view["progress"] = {"done": d["totals"]["done"], "total": d["totals"]["planned"]}
         view["counts"] = d["counts"]
@@ -570,6 +705,9 @@ def run_view(run_dir: Path, detail: bool) -> dict | None:
         if detail:
             view["tla"] = d
     else:
+        prm = meta["params"]
+        view["binary"] = {"path": str_or_none(prm.get("vopr")), "built": num_or_none(prm.get("vopr_built")),
+                          "older_than_commit": meta["binary_older_than_commit"]}
         d = sim_detail(run_dir, meta)
         view["progress"] = {"done": d["done"], "total": d["total"]}
         view["counts"] = d["counts"]

@@ -51,9 +51,24 @@ from pathlib import Path
 
 import runstore
 
-SCENARIOS = ("metadata transaction distributed-data distributed-transaction data-plane derived-workflow "
-             "backup-restore clock-fault wal persistent index-manager db-split raft lsm standby "
-             "standby-scaling").split()
+VOPR_CLI = runstore.ZIG_DIR / "pkg" / "antfly" / "src" / "vopr" / "cli.zig"
+CAMPAIGN_USAGE_RE = re.compile(r"vopr campaign --scenario ([a-z0-9|-]+)")
+# Used only when cli.zig cannot be read; the test suite checks it against cli.zig.
+FALLBACK_SCENARIOS = ("metadata transaction distributed-data distributed-transaction transaction-occ data-plane "
+                      "derived-workflow backup-restore clock-fault node-drain placement-evidence ha-handoff "
+                      "ha-handoff-colony-wait serverless-publication wal persistent index-manager db-split raft "
+                      "lsm standby standby-scaling").split()
+
+
+def campaign_scenarios(cli_source: Path = VOPR_CLI) -> list[str]:
+    """Scenarios from `vopr campaign`'s own usage line in cli.zig."""
+    try:
+        m = CAMPAIGN_USAGE_RE.search(cli_source.read_text())
+    except OSError:
+        m = None
+    return m.group(1).split("|") if m else list(FALLBACK_SCENARIOS)
+
+
 PROGRESS_RE = re.compile(r"^history-(\d+)-([0-9a-f]+)\.progress\.json$")
 TERMINAL = runstore.SIM_TERMINAL_PHASES
 # Traces larger than this are only tail-read (summary and failures live at the
@@ -94,6 +109,7 @@ def read_trace_facts(path: Path) -> dict:
                 facts["faults"] = faults
                 facts["fault_kinds"] = kinds
             else:
+                facts["faults_uncounted"] = True  # too large to scan; the dashboard says so
                 f.seek(max(0, size - 256 * 1024))
                 lines = f.read().decode("utf-8", "replace").splitlines()[1:]
     except OSError:
@@ -187,9 +203,58 @@ def parse_kv(line: str) -> dict:
     return out
 
 
+def parse_campaign_line(rest: str) -> dict:
+    """The `VOPR campaign ...` summary. Its last field, artifacts=, is an
+    unquoted path that may contain spaces or `k=v` text, so it is split off
+    before the other fields are parsed. Display only: the verdict comes from
+    the exit status and results.json."""
+    head, sep, artifacts = rest.partition(" artifacts=")
+    out = parse_kv(head)
+    if sep:
+        out["artifacts"] = artifacts
+    return out
+
+
+def campaign_verdict(code: int | None, cancelled: bool, results, histories: int, scenario: str,
+                     errors: list[str]) -> tuple[str, list[str]]:
+    """(status, reasons). Passed only when the campaign (run with
+    --fail-on-findings) exited 0 and its results.json shows every requested
+    history consumed with no failure, divergence, harness error, or seeded
+    finding. Terminal text is never evidence of a pass."""
+    if cancelled:
+        return "cancelled", ["cancelled"]
+    reasons = []
+    if code != 0:
+        reasons.append(f"vopr exited {code}")
+    if errors:
+        reasons.append(f"{len(errors)} harness/replay error line(s)")
+    if not isinstance(results, dict) or not str(results.get("format", "")).startswith("vopr-"):
+        reasons.append("no readable results.json")
+    else:
+        def count(section: str, key: str):
+            sec = results.get(section)
+            v = sec.get(key) if isinstance(sec, dict) else None
+            return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+        if results.get("scenario") != scenario:
+            reasons.append(f"results.json is for scenario {results.get('scenario')!r}")
+        for section, key in (("histories", "failed"), ("histories", "replay_divergences"),
+                             ("histories", "harness_errors"), ("corpus", "seeded_findings")):
+            v = count(section, key)
+            if v is None:
+                reasons.append(f"results.json lacks {section}.{key}")
+            elif v:
+                reasons.append(f"{section}.{key}={v}")
+        consumed = count("budget", "histories_consumed")
+        if consumed != histories:
+            reasons.append(f"{consumed} of {histories} histories consumed")
+    return ("failed" if reasons else "passed"), reasons
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--scenario", default="metadata", choices=SCENARIOS)
+    ap.add_argument("--scenario", default="metadata", choices=campaign_scenarios(),
+                    help="a scenario listed in `vopr campaign` usage (cli.zig)")
     ap.add_argument("--histories", "--seeds", type=int, default=200, help="histories (seeds) to run")
     ap.add_argument("--transitions", type=int, help="transition budget per history (only metadata and "
                     "standby-scaling accept a non-default value)")
@@ -213,7 +278,8 @@ def main() -> int:
     events = run_dir / "events.jsonl"
     events.touch()
     command = [str(args.vopr), "campaign", "--scenario", args.scenario, "--histories", str(args.histories),
-               "--workers", str(args.workers), "--seed", str(seed), "--artifact-dir", str(art)]
+               "--workers", str(args.workers), "--seed", str(seed), "--artifact-dir", str(art),
+               "--fail-on-findings"]
     if args.transitions:
         command += ["--transitions", str(args.transitions)]
     if args.policy:
@@ -227,6 +293,11 @@ def main() -> int:
               "diagnostics": args.diagnostics, "vopr": str(args.vopr),
               "vopr_built": vopr_stat.st_mtime}
     meta = runstore.base_meta("sim", run_dir, f"VOPR {args.scenario}", params, command)
+    # meta.git describes the checkout, not the executable. A binary older than
+    # the checked-out commit (e.g. NO_BUILD=1 after switching branches) may not
+    # contain it; record that so the dashboard can say so.
+    commit_time = meta["git"].get("commit_time")
+    meta["binary_older_than_commit"] = bool(commit_time and vopr_stat.st_mtime < commit_time)
     meta["replay_hint"] = {
         "binary": f"{shlex.quote(str(args.vopr))} replay --trace {{trace}}",
         "zig_build": "cd zig && zig build vopr-replay -- --trace {trace}",
@@ -240,7 +311,7 @@ def main() -> int:
 
     def on_line(line: str) -> None:
         if line.startswith("VOPR campaign "):
-            summary["campaign"] = parse_kv(line[len("VOPR campaign "):])
+            summary["campaign"] = parse_campaign_line(line[len("VOPR campaign "):])
         elif line.startswith("VOPR property "):
             summary["properties"].append(parse_kv(line[len("VOPR property "):]))
         elif line.startswith("VOPR failure "):
@@ -267,17 +338,9 @@ def main() -> int:
         summary["results"] = results
     runstore.write_json_atomic(run_dir / "summary.json", summary)
 
-    camp = summary["campaign"] or {}
-    findings = sum(int(camp.get(k, 0) or 0) for k in ("failed", "divergent", "harness_errors"))
-    if child.cancelled:
-        status = "cancelled"
-    elif code != 0 or findings or summary["errors"] or not camp:
-        status = "failed"
-    else:
-        status = "passed"
-    runstore.finish_meta(run_dir / "meta.json", meta, status, code)
-    print(f"correctness run {run_dir.name}: {status} (exit {code}, findings {findings})", flush=True)
-    return code if code else (1 if status == "failed" else 0)
+    status, reasons = campaign_verdict(code, child.cancelled, results, args.histories, args.scenario,
+                                       summary["errors"])
+    return runstore.finish_verdict(run_dir, meta, status, code, reasons)
 
 
 if __name__ == "__main__":

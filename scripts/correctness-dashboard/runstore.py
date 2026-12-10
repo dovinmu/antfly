@@ -90,10 +90,14 @@ def git_info() -> dict:
         except (OSError, subprocess.SubprocessError):
             return ""
 
+    # The checkout's state when the run started; it does not identify an
+    # executable built earlier (see run_sim's binary_older_than_commit).
+    commit_time = git("log", "-1", "--format=%ct", "HEAD")
     return {
         "rev": git("rev-parse", "--short=12", "HEAD"),
         "branch": git("rev-parse", "--abbrev-ref", "HEAD"),
         "dirty": bool(git("status", "--porcelain", "--untracked-files=no")),
+        "commit_time": int(commit_time) if commit_time.isdigit() else None,
     }
 
 
@@ -169,6 +173,17 @@ def finish_meta(meta_path: Path, meta: dict, status: str, exit_code: int | None,
     meta["exit_code"] = exit_code
     meta["finished"] = time.time()
     write_json_atomic(meta_path, meta)
+
+
+def finish_verdict(run_dir: Path, meta: dict, status: str, exit_code: int | None, reasons: list[str]) -> int:
+    """Record a runner's verdict in meta.json, print it, and return the runner's
+    exit status (non-zero when the run failed, even if the child exited 0)."""
+    failed = status == "failed"
+    extra = {"verdict_reasons": reasons} if failed else {}
+    finish_meta(run_dir / "meta.json", meta, status, exit_code, **extra)
+    detail = f"; {'; '.join(reasons)}" if failed else ""
+    print(f"correctness run {run_dir.name}: {status} (exit {exit_code}{detail})", flush=True)
+    return exit_code if exit_code else (1 if failed else 0)
 
 
 def pid_alive(pid) -> bool:

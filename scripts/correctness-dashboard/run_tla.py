@@ -39,6 +39,7 @@ Examples (from the repository root):
 from __future__ import annotations
 
 import argparse
+import json
 import subprocess
 import sys
 
@@ -55,13 +56,52 @@ def catalogue() -> list[dict]:
     return [dict(zip(header, l.split("\t"))) for l in lines[1:]]
 
 
+def read_results(path) -> dict[str, dict]:
+    """The dispatcher's --json records by check id (later records win)."""
+    out: dict[str, dict] = {}
+    try:
+        text = path.read_text()
+    except OSError:
+        return out
+    for line in text.splitlines():
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and isinstance(rec.get("id"), str):
+            out[rec["id"]] = rec
+    return out
+
+
+def run_verdict(code: int | None, cancelled: bool, plan: list[dict], results_path) -> tuple[str, list[str]]:
+    """(status, reasons). Passed needs exit 0 *and* an ok result record for
+    every planned check: a dispatcher that exits 0 without running its checks
+    (e.g. it could not write its session files) must not read as a pass."""
+    if cancelled:
+        return "cancelled", ["cancelled"]
+    reasons = []
+    if code != 0:
+        reasons.append(f"tla-check.sh exited {code}")
+    results = read_results(results_path)
+    missing = [c["id"] for c in plan if c["id"] not in results]
+    not_ok = [c["id"] for c in plan if c["id"] in results and results[c["id"]].get("ok") is not True]
+    if missing:
+        reasons.append(f"{len(missing)} of {len(plan)} planned checks have no result record"
+                       f" (first: {', '.join(missing[:3])})")
+    if not_ok:
+        reasons.append(f"{len(not_ok)} checks did not get their expected outcome (first: {', '.join(not_ok[:3])})")
+    if not plan:
+        reasons.append("no checks were planned")
+    return ("failed" if reasons else "passed"), reasons
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     what = ap.add_mutually_exclusive_group(required=True)
     what.add_argument("--tier", help="core|fast|heavy|manual, or gate|quick|negative")
     what.add_argument("--gate", action="store_true", help="the full run: audit + SANY + core + fast + heavy + every mutant")
     what.add_argument("--quick", action="store_true", help="the full run without the heavy tier")
-    what.add_argument("--negative", action="store_true", help="every Bad* mutant")
+    what.add_argument("--negative", action="store_true", help="every gate Bad* mutant (tier=heavy mutants run with --tier heavy)")
     what.add_argument("--check", action="append", metavar="ID", help="run named checks (repeatable)")
     ap.add_argument("-j", "--jobs", type=int, help="parallel TLC runs for fast checks and mutants")
     ap.add_argument("--label", help="suffix for the run id (default: the tier or 'checks')")
@@ -82,8 +122,10 @@ def main() -> int:
         mode, sub = "quick", ["quick"]
         plan = [c for c in cat if c["tier"] in ("core", "fast", "negative")]
     elif args.negative:
+        # Same selection as tla-check.sh run_negative: tier=heavy mutants run
+        # only with `tier heavy`.
         mode, sub = "negative", ["negative"]
-        plan = [c for c in cat if c["kind"] == "mutant"]
+        plan = [c for c in cat if c["kind"] == "mutant" and c["tier"] == "negative"]
     elif args.tier:
         mode, sub = f"tier {args.tier}", ["tier", args.tier]
         plan = [c for c in cat if c["tier"] == args.tier]
@@ -120,10 +162,8 @@ def main() -> int:
     except Exception as exc:  # record the failure rather than leave the run "running"
         runstore.finish_meta(run_dir / "meta.json", meta, "error", None, error=repr(exc))
         raise
-    status = "cancelled" if child.cancelled else ("passed" if code == 0 else "failed")
-    runstore.finish_meta(run_dir / "meta.json", meta, status, code)
-    print(f"correctness run {run_dir.name}: {status} (exit {code})", flush=True)
-    return code
+    status, reasons = run_verdict(code, child.cancelled, plan, run_dir / "results.jsonl")
+    return runstore.finish_verdict(run_dir, meta, status, code, reasons)
 
 
 if __name__ == "__main__":
