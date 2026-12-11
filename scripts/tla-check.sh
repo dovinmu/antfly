@@ -47,6 +47,9 @@ commands:
 options:
   --json <path>         write one JSON object per check to <path> (JSON Lines)
   --artifacts <dir>     keep each check's TLC log and counterexample in <dir>
+  --events <path>       append live progress events (JSON Lines) to <path>
+                        while running: stage, check start (with the live TLC
+                        log path), and check finish (with the --json record)
   -j, --jobs <n>        parallel TLC runs for fast/mutant checks (default:
                         $TLA_JOBS, else half the CPUs, at most 8)
   -v, --verbose         stream TLC output
@@ -72,12 +75,14 @@ abspath() { # resolve a user-supplied path against the caller's cwd
 
 JSON_OUT="${TLA_JSON:-}"
 ARTIFACTS="${TLA_ARTIFACTS:-}"
+EVENTS="${TLA_EVENTS:-}"
 JOBS="${TLA_JOBS:-}"
 VERBOSE="${TLA_VERBOSE:-0}"
 while [ $# -gt 0 ]; do
     case "$1" in
     --json) JSON_OUT="${2:?--json needs a path}"; shift 2 ;;
     --artifacts) ARTIFACTS="${2:?--artifacts needs a directory}"; shift 2 ;;
+    --events) EVENTS="${2:?--events needs a path}"; shift 2 ;;
     -j|--jobs) JOBS="${2:?--jobs needs a number}"; shift 2 ;;
     -v|--verbose) VERBOSE=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -86,6 +91,8 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$JSON_OUT" ] && JSON_OUT="$(abspath "$JSON_OUT")"
 [ -n "$ARTIFACTS" ] && { ARTIFACTS="$(abspath "$ARTIFACTS")"; mkdir -p "$ARTIFACTS"; }
+# Parallel batches re-enter this script per check; they inherit TLA_EVENTS.
+[ -n "$EVENTS" ] && { EVENTS="$(abspath "$EVENTS")"; mkdir -p "$(dirname "$EVENTS")"; export TLA_EVENTS="$EVENTS"; }
 if [ -z "$JOBS" ]; then
     ncpu="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)"
     JOBS=$(( ncpu / 2 )); [ "$JOBS" -lt 1 ] && JOBS=1; [ "$JOBS" -gt 8 ] && JOBS=8
@@ -209,6 +216,20 @@ json_val() { # number, null, or string
 
 now() { if [ -n "${EPOCHREALTIME:-}" ]; then echo "$EPOCHREALTIME"; else date +%s; fi; }
 
+# --events: one JSON object per line, appended with a single write so
+# concurrent checks in a parallel batch do not interleave within a line.
+emit_event() { # $1 = JSON object
+    [ -n "$EVENTS" ] || return 0
+    printf '%s\n' "$1" >> "$EVENTS"
+}
+emit_stage() { # $1 = stage name
+    emit_event "{\"event\":\"stage\",\"t\":$(now),\"name\":$(json_str "$1")}"
+}
+emit_finish() { # $1 = id, $2 = result file
+    [ -n "$EVENTS" ] && [ -s "$2" ] || return 0
+    emit_event "{\"event\":\"finish\",\"t\":$(now),\"id\":$(json_str "$1"),\"result\":$(cat "$2")}"
+}
+
 # --- one TLC check ---------------------------------------------------------------
 
 # run_check <id> [workers]
@@ -231,6 +252,7 @@ run_check() {
     expected=pass; [ "$C_KIND" = mutant ] && expected=violation
 
     start="$(now)"
+    emit_event "{\"event\":\"start\",\"t\":${start},\"id\":$(json_str "$id"),\"workers\":$(json_str "$workers"),\"log\":$(json_str "$log")}"
     local tlc=("$TLA_JAVA" -XX:+UseParallelGC -cp "${TLA2TOOLS}:${COMMUNITY_MODULES}" tlc2.TLC
         -config "$cfg" -metadir "${dir}/states" -noGenerateSpecTE -dumpTrace json "$cex"
         -workers "$workers" -deadlock "$spec")
@@ -289,6 +311,7 @@ run_check() {
         printf 'FAIL  %-9s %-58s could not write its result record\n' "$C_TIER" "$id"
         return 1
     }
+    emit_finish "$id" "${SESSION}/results/${id}.json"
 
     local detail="${distinct:-?} distinct states, depth ${depth:-?}, ${wall}s"
     if [ "$ok" = true ]; then
@@ -317,6 +340,7 @@ record_error() { # $1 = id, $2 = message
     new_session
     printf '{"id":%s,"outcome":"error","ok":false,"message":%s}\n' "$(json_str "$1")" "$(json_str "$2")" \
         > "${SESSION}/results/$1.json"
+    emit_finish "$1" "${SESSION}/results/$1.json"
     echo "$1" >> "${SESSION}/failed"
     echo "FAIL  $1: $2"
 }
@@ -369,6 +393,7 @@ run_tier() {
     local ids; ids="$(ids_where "\$4 == \"$1\"")"
     [ -n "$ids" ] || { echo "tla-check: no checks in tier '$1'" >&2; return 1; }
     echo "== tier ${1}"
+    emit_stage "tier ${1}"
     # shellcheck disable=SC2086
     if [ "$1" = fast ]; then run_batch 1 $ids; else run_batch auto $ids; fi
 }
@@ -377,6 +402,7 @@ run_negative() {
     local ids; ids="$(ids_where '$5 == "mutant" && $4 == "negative"')"
     [ -n "$ids" ] || { echo "tla-check: no mutants found" >&2; return 1; }
     echo "== mutants (each must fail on a named invariant or property)"
+    emit_stage "mutants"
     # shellcheck disable=SC2086
     run_batch 1 $ids
 }
@@ -385,6 +411,7 @@ run_negative() {
 
 run_smoke() {
     echo "== SANY parse"
+    emit_stage "smoke"
     local dir files out fail=0
     for dir in $(all_modules | sed 's|/[^/]*$||' | sort -u); do
         files="$(cd "$dir" && ls *.tla | grep -v '_TTrace_')"
@@ -444,6 +471,7 @@ config_path() {
 run_audit() {
     local fail=0 cfgs model sec body names tier spec
     echo "== tla-audit: ${SPEC_ROOT}"
+    emit_stage "audit"
 
     # 1. Module names must be unique; the dispatcher resolves modules by name.
     local dups

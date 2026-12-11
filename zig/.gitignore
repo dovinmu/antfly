@@ -28,5 +28,7 @@ pkg/inference/onnxruntime/
 # Local standalone research-job state
 /api-research-jobs/
 
+# Correctness dashboard run store (scripts/correctness-dashboard)
+.correctness-runs/
 # Trace conformance runs (make tla-conformance)
 .tla-conformance/
